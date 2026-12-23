@@ -674,16 +674,18 @@ impl GetFirmwareVersion for AntMinerV2020 {
 
 impl GetHashboards for AntMinerV2020 {
     fn parse_hashboards(&self, data: &HashMap<DataField, Value>) -> Vec<BoardData> {
-        let mut hashboards: Vec<BoardData> =
-            (0..self.device_info.hardware.board_count().unwrap_or(0))
-                .map(|idx| {
-                    BoardData::new(idx, self.device_info.hardware.chips_for_board(idx as usize))
-                })
-                .collect();
-
-        let Some(stats_data) = data.get(&DataField::Hashboards).and_then(|v| v.as_object()) else {
-            return hashboards;
+        let Some(stats_data) = data.get(&DataField::Hashboards).and_then(Value::as_object) else {
+            return Vec::new();
         };
+        let mut hashboards: Vec<BoardData> = super::hashboard::reported_positions(stats_data)
+            .into_iter()
+            .map(|position| {
+                BoardData::new(
+                    position,
+                    self.device_info.hardware.chips_for_board(position as usize),
+                )
+            })
+            .collect();
 
         let unit = stats_data
             .get("rate_unit")
@@ -693,7 +695,7 @@ impl GetHashboards for AntMinerV2020 {
         let algo = self.device_info.algo;
 
         for board in hashboards.iter_mut() {
-            let idx = board.position + 1;
+            let idx = u16::from(board.position) + 1;
 
             board.hashrate = stats_data
                 .get(&format!("chain_rate{idx}"))
@@ -721,6 +723,9 @@ impl GetHashboards for AntMinerV2020 {
                         .filter(|&t| t > 0.0)
                         .map(Temperature::from_celsius)
                 });
+
+            (board.inlet_chip_temperature, board.outlet_chip_temperature) =
+                super::hashboard::chip_temperatures(stats_data, idx);
 
             board.working_chips = stats_data
                 .get(&format!("chain_acn{idx}"))

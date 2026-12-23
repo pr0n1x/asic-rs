@@ -385,21 +385,22 @@ impl GetControlBoardVersion for WhatsMinerV2 {
 }
 impl GetHashboards for WhatsMinerV2 {
     fn parse_hashboards(&self, data: &HashMap<DataField, Value>) -> Vec<BoardData> {
-        let mut hashboards: Vec<BoardData> =
-            (0..self.device_info.hardware.board_count().unwrap_or(0))
-                .map(|idx| {
-                    BoardData::new(idx, self.device_info.hardware.chips_for_board(idx as usize))
-                })
-                .collect();
-
         let Some(hashboard_data) = data.get(&DataField::Hashboards) else {
-            return hashboards;
+            return Vec::new();
         };
-
-        for board in hashboards.iter_mut() {
-            let idx = board.position as usize;
-            board.hashrate = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/MHS av"))
+        let reported = super::shared::hashboard::reported_boards(
+            hashboard_data,
+            "DEVS",
+            &["Slot", "ASC", "ID"],
+        );
+        let mut hashboards = Vec::with_capacity(reported.len());
+        for (position, readings) in reported {
+            let mut board = BoardData::new(
+                position,
+                self.device_info.hardware.chips_for_board(position as usize),
+            );
+            board.hashrate = readings
+                .get("MHS av")
                 .and_then(|val| val.as_f64())
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .map(|f| {
@@ -410,8 +411,8 @@ impl GetHashboards for WhatsMinerV2 {
                     }
                     .as_default_unit()
                 });
-            board.expected_hashrate = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Factory GHS"))
+            board.expected_hashrate = readings
+                .get("Factory GHS")
                 .and_then(|val| val.as_f64())
                 .filter(|value| value.is_finite() && *value >= 0.0)
                 .map(|f| {
@@ -422,28 +423,28 @@ impl GetHashboards for WhatsMinerV2 {
                     }
                     .as_default_unit()
                 });
-            board.board_temperature = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Temperature"))
+            board.board_temperature = readings
+                .get("Temperature")
                 .and_then(|val| val.as_f64())
                 .map(Temperature::from_celsius);
-            board.inlet_chip_temperature = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Chip Temp Min"))
+            board.inlet_chip_temperature = readings
+                .get("Chip Temp Min")
                 .and_then(|val| val.as_f64())
                 .map(Temperature::from_celsius);
-            board.outlet_chip_temperature = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Chip Temp Max"))
+            board.outlet_chip_temperature = readings
+                .get("Chip Temp Max")
                 .and_then(|val| val.as_f64())
                 .map(Temperature::from_celsius);
-            board.working_chips = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Effective Chips"))
+            board.working_chips = readings
+                .get("Effective Chips")
                 .and_then(|val| val.as_u64())
                 .map(|u| u as u16);
-            board.serial_number = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/PCB SN"))
+            board.serial_number = readings
+                .get("PCB SN")
                 .and_then(|val| val.as_str())
                 .map(String::from);
-            board.frequency = hashboard_data
-                .pointer(&format!("/DEVS/{idx}/Frequency"))
+            board.frequency = readings
+                .get("Frequency")
                 .and_then(|val| val.as_f64())
                 .map(Frequency::from_megahertz);
             board.active = Some(
@@ -453,6 +454,7 @@ impl GetHashboards for WhatsMinerV2 {
                     .map(|h| h.value > 0.0)
                     .unwrap_or(false),
             );
+            hashboards.push(board);
         }
 
         hashboards

@@ -1,3 +1,4 @@
+mod hashboard;
 mod releases;
 pub mod v2018;
 pub mod v2020;
