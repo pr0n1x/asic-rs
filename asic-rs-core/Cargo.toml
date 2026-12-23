@@ -18,6 +18,9 @@ semver.workspace = true
 async-trait.workspace = true
 anyhow.workspace  = true
 reqwest.workspace  = true
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
 serde_json.workspace  = true
 ts-rs.workspace = true
 tracing.workspace  = true
@@ -31,6 +34,7 @@ asic-rs-pydantic = { workspace = true, optional = true }
 pyo3 = {workspace = true, optional = true}
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
 tempfile = "3.27"
 
 [features]

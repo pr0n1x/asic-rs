@@ -382,17 +382,40 @@ impl<'a> DataCollector<'a> {
     /// Command payloads and errors are deliberately absent from the report;
     /// they may contain miner credentials or private network details.
     pub async fn collect_report(&mut self, fields: &[DataField]) -> DataCollectionReport {
+        self.collect_report_inner(fields, None).await
+    }
+
+    /// Bound each command independently so one stalled request does not erase
+    /// fields received from the other commands. Timed-out fields are failed.
+    pub async fn collect_report_with_timeout(
+        &mut self,
+        fields: &[DataField],
+        command_timeout: std::time::Duration,
+    ) -> DataCollectionReport {
+        self.collect_report_inner(fields, Some(command_timeout))
+            .await
+    }
+
+    async fn collect_report_inner(
+        &mut self,
+        fields: &[DataField],
+        command_timeout: Option<std::time::Duration>,
+    ) -> DataCollectionReport {
         let mut results = HashMap::new();
         let mut field_status = HashMap::new();
         let required_commands: Vec<MinerCommand> =
             self.get_required_commands(fields).into_iter().collect();
 
         // Execute all API commands concurrently
-        let responses = futures::future::join_all(
-            required_commands
-                .iter()
-                .map(|cmd| self.client.get_api_result(cmd)),
-        )
+        let responses = futures::future::join_all(required_commands.iter().map(|cmd| async {
+            let request = self.client.get_api_result(cmd);
+            match command_timeout {
+                Some(deadline) => tokio::time::timeout(deadline, request)
+                    .await
+                    .map_err(anyhow::Error::from)?,
+                None => request.await,
+            }
+        }))
         .await;
 
         let mut failed = HashSet::new();
@@ -555,6 +578,37 @@ mod collection_report_tests {
         async fn get_api_result(&self, _command: &MinerCommand) -> anyhow::Result<Value> {
             anyhow::bail!("test client should be supplied separately")
         }
+    }
+
+    #[derive(Debug)]
+    struct StalledIdentity;
+
+    #[async_trait]
+    impl APIClient for StalledIdentity {
+        async fn get_api_result(&self, command: &MinerCommand) -> anyhow::Result<Value> {
+            if *command == TestMiner::rate_command() {
+                Ok(json!({ "rate": 0 }))
+            } else {
+                std::future::pending().await
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn command_deadline_preserves_other_commands_observations() {
+        /// The timer is driven by paused Tokio time.
+        const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+        let miner = TestMiner;
+        let mut collector = DataCollector::new_with_client(&miner, &StalledIdentity);
+        let report = collector
+            .collect_report_with_timeout(&[DataField::Hashrate, DataField::Mac], COMMAND_TIMEOUT)
+            .await;
+        assert_eq!(report.values.get(&DataField::Hashrate), Some(&json!(0)));
+        assert!(!report.values.contains_key(&DataField::Mac));
+        assert_eq!(
+            report.diagnostics.field_status[&DataField::Mac],
+            FieldCollectionStatus::Failed
+        );
     }
 
     #[tokio::test]

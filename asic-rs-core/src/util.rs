@@ -1,6 +1,9 @@
 use std::{
     net::IpAddr,
-    sync::LazyLock,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -154,6 +157,15 @@ pub async fn read_stream_response(
     stream: &mut (impl AsyncRead + Unpin),
     timeout: Duration,
 ) -> anyhow::Result<String> {
+    read_stream_response_observed(stream, timeout, &AtomicBool::new(false)).await
+}
+
+/// Record receipt before parsing or waiting for the rest of the response.
+pub async fn read_stream_response_observed(
+    stream: &mut (impl AsyncRead + Unpin),
+    timeout: Duration,
+    response_received: &AtomicBool,
+) -> anyhow::Result<String> {
     tokio::time::timeout(timeout, async {
         let mut response = String::new();
         let mut buffer = [0u8; 8192];
@@ -164,6 +176,7 @@ pub async fn read_stream_response(
                 break;
             }
 
+            response_received.store(true, Ordering::Relaxed);
             let chunk = String::from_utf8_lossy(&buffer[..bytes_read]);
             response.push_str(&chunk);
 
@@ -215,6 +228,16 @@ pub async fn send_rpc_command_on_port(
     command: &'static str,
     port: u16,
 ) -> Option<serde_json::Value> {
+    send_rpc_command_observed(ip, command, port, &AtomicBool::new(false)).await
+}
+
+/// RPC discovery with evidence that survives a malformed or partial response.
+pub async fn send_rpc_command_observed(
+    ip: &IpAddr,
+    command: &'static str,
+    port: u16,
+    response_received: &AtomicBool,
+) -> Option<serde_json::Value> {
     let response = {
         let mut stream = connect_tcp_stream((*ip, port), DEFAULT_RPC_TIMEOUT)
             .await
@@ -229,7 +252,7 @@ pub async fn send_rpc_command_on_port(
             return None;
         }
 
-        read_stream_response(&mut stream, DEFAULT_RPC_TIMEOUT).await
+        read_stream_response_observed(&mut stream, DEFAULT_RPC_TIMEOUT, response_received).await
     };
     let response = match response {
         Ok(r) => r,
@@ -273,6 +296,104 @@ pub async fn send_web_command_on_port(
         .ok()?;
     tracing::trace!("got response from miner: {text}");
     Some((text, headers, status))
+}
+
+/// HTTP discovery with receipt evidence, including invalid or incomplete headers.
+/// The connection is polled in this future and is dropped with its caller.
+pub async fn send_web_command_observed(
+    ip: &IpAddr,
+    command: &'static str,
+    port: u16,
+    response_received: &AtomicBool,
+) -> Option<(String, HeaderMap, StatusCode)> {
+    use http_body_util::{BodyExt, Empty};
+    use hyper::{Request, body::Bytes, client::conn::http1};
+    use hyper_util::rt::TokioIo;
+
+    let request = async {
+        let stream = connect_tcp_stream((*ip, port), DEFAULT_RPC_TIMEOUT).await?;
+        let io = observed_http::Stream {
+            stream,
+            response_received,
+        };
+        let (mut sender, connection) = http1::handshake(TokioIo::new(io)).await?;
+        let authority = std::net::SocketAddr::new(*ip, port).to_string();
+        let request = Request::builder()
+            .uri(command)
+            .header("host", authority)
+            .header("connection", "close")
+            .body(Empty::<Bytes>::new())?;
+        let response = async {
+            let response = sender.send_request(request).await?;
+            let (parts, body) = response.into_parts();
+            let bytes = body.collect().await?.to_bytes();
+            Ok::<_, anyhow::Error>((
+                String::from_utf8_lossy(&bytes).into_owned(),
+                parts.headers,
+                parts.status,
+            ))
+        };
+        tokio::pin!(response);
+        tokio::select! {
+            result = &mut response => result,
+            result = connection => {
+                result?;
+                response.await
+            }
+        }
+    };
+    tokio::time::timeout(DEFAULT_RPC_TIMEOUT, request)
+        .await
+        .ok()?
+        .ok()
+}
+
+mod observed_http {
+    use super::*;
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    pub(super) struct Stream<'a> {
+        pub stream: TcpStream,
+        pub response_received: &'a AtomicBool,
+    }
+
+    impl AsyncRead for Stream<'_> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let before = buf.filled().len();
+            let result = Pin::new(&mut self.stream).poll_read(cx, buf);
+            if buf.filled().len() > before {
+                self.response_received.store(true, Ordering::Relaxed);
+            }
+            result
+        }
+    }
+
+    impl AsyncWrite for Stream<'_> {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Pin::new(&mut self.stream).poll_write(cx, buf)
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_flush(cx)
+        }
+
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.stream).poll_shutdown(cx)
+        }
+    }
 }
 
 #[tracing::instrument(level = "debug")]

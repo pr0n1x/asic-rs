@@ -27,6 +27,19 @@ value. Python methods are awaitable and use `None` for missing or unsupported
 values. Go methods are synchronous (the FFI drives a Tokio runtime) and return
 `error`; a missing miner is `asic_go.ErrNotFound`.
 
+### Discovery response evidence
+
+Rust callers that distinguish an unavailable device from an unreadable reply can
+use `MinerFactory::get_miner_report`. Its `miner` has the same optional backend
+shape as `get_miner`; `response_received` records response bytes even when parsing,
+identification, or a later read times out. A responding but unidentified peer may
+be unsupported or malformed. Dropping discovery closes its outstanding requests.
+
+`DataCollector::collect_report_with_timeout` bounds each required command
+independently. Successful fields remain in the report when another command times
+out; that command's fields have failed status. Construct a new collector for each
+observation to keep its command cache local to that read.
+
 ## Examples
 
 The paired examples below use stable markers so documentation tools can render

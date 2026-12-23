@@ -6,7 +6,10 @@ use std::{
     panic::AssertUnwindSafe,
     pin::Pin,
     str::FromStr,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     task::{Context, Poll, ready},
     time::Duration,
 };
@@ -19,7 +22,7 @@ use asic_rs_core::{
         identification::WebResponse,
         miner::{Miner, MinerAuth},
     },
-    util::{send_rpc_command_on_port, send_web_command_on_port},
+    util::{send_rpc_command_observed, send_web_command_observed},
 };
 use futures::{
     Stream, StreamExt,
@@ -31,6 +34,13 @@ use ipnet::IpNet;
 use rand::seq::SliceRandom;
 use tokio::{net::TcpSocket, sync::Semaphore, task::JoinHandle, time::timeout};
 use tracing::Instrument;
+
+/// Discovery outcome retaining whether the peer sent response bytes.
+/// A responding but unidentified peer may be unsupported or malformed.
+pub struct DiscoveryReport {
+    pub miner: Option<Box<dyn Miner>>,
+    pub response_received: bool,
+}
 
 const IDENTIFICATION_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTIVITY_TIMEOUT: Duration = Duration::from_secs(1);
@@ -164,15 +174,17 @@ async fn get_miner_type_from_command(
     ip: IpAddr,
     command: DiscoveryCommand,
     registry: Arc<[Arc<dyn FirmwareEntry>]>,
+    response_received: &AtomicBool,
 ) -> Option<Arc<dyn FirmwareEntry>> {
     match command {
         DiscoveryCommand::RPC { command, port } => {
-            let response = send_rpc_command_on_port(&ip, command, port).await?;
+            let response = send_rpc_command_observed(&ip, command, port, response_received).await?;
             let upper = response.to_string().to_uppercase();
             registry.iter().find(|fw| fw.identify_rpc(&upper)).cloned()
         }
         DiscoveryCommand::Web { command, port } => {
-            let (body, headers, status) = send_web_command_on_port(&ip, command, port).await?;
+            let (body, headers, status) =
+                send_web_command_observed(&ip, command, port, response_received).await?;
             let auth_header = headers
                 .get("www-authenticate")
                 .and_then(|h| h.to_str().ok())
@@ -214,10 +226,16 @@ async fn get_miner_type_from_command_catch_unwind(
     ip: IpAddr,
     command: DiscoveryCommand,
     registry: Arc<[Arc<dyn FirmwareEntry>]>,
+    response_received: &AtomicBool,
 ) -> Option<Arc<dyn FirmwareEntry>> {
-    match AssertUnwindSafe(get_miner_type_from_command(ip, command, registry))
-        .catch_unwind()
-        .await
+    match AssertUnwindSafe(get_miner_type_from_command(
+        ip,
+        command,
+        registry,
+        response_received,
+    ))
+    .catch_unwind()
+    .await
     {
         Ok(result) => result,
         Err(panic_info) => {
@@ -473,8 +491,16 @@ impl MinerFactory {
     /// overridden via [`Self::with_firmware_discovery_auth`].
     #[tracing::instrument(level = "debug", skip(self))]
     pub async fn get_miner(&self, ip: IpAddr) -> Result<Option<Box<dyn Miner>>> {
-        let discovery = AssertUnwindSafe(self.get_miner_inner(ip)).catch_unwind();
-        match timeout(self.identification_timeout, discovery).await {
+        Ok(self.get_miner_report(ip).await?.miner)
+    }
+
+    /// Discover a miner while preserving response evidence across parse failures
+    /// and the identification deadline. Dropping this future closes its requests.
+    pub async fn get_miner_report(&self, ip: IpAddr) -> Result<DiscoveryReport> {
+        let response_received = AtomicBool::new(false);
+        let discovery =
+            AssertUnwindSafe(self.get_miner_inner(ip, &response_received)).catch_unwind();
+        let miner = match timeout(self.identification_timeout, discovery).await {
             Ok(Ok(result)) => result,
             Ok(Err(panic_info)) => {
                 let msg = panic_message(&*panic_info);
@@ -490,10 +516,18 @@ impl MinerFactory {
                 );
                 Ok(None)
             }
-        }
+        }?;
+        Ok(DiscoveryReport {
+            miner,
+            response_received: response_received.load(Ordering::Relaxed),
+        })
     }
 
-    async fn get_miner_inner(&self, ip: IpAddr) -> Result<Option<Box<dyn Miner>>> {
+    async fn get_miner_inner(
+        &self,
+        ip: IpAddr,
+        response_received: &AtomicBool,
+    ) -> Result<Option<Box<dyn Miner>>> {
         let registry: Arc<[Arc<dyn FirmwareEntry>]> = Arc::from(
             self.search_firmwares
                 .clone()
@@ -512,7 +546,12 @@ impl MinerFactory {
             let mut discovery_tasks = FuturesUnordered::new();
             for command in commands {
                 let reg = registry.clone();
-                discovery_tasks.push(get_miner_type_from_command_catch_unwind(ip, command, reg));
+                discovery_tasks.push(get_miner_type_from_command_catch_unwind(
+                    ip,
+                    command,
+                    reg,
+                    response_received,
+                ));
             }
 
             let mut found: Option<Arc<dyn FirmwareEntry>> = None;
